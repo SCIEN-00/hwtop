@@ -4,6 +4,8 @@ Terminal monitor for small Linux home servers: RAM, CPU (per core, P/E cores, te
 
 Single Python file, no dependencies beyond the Python 3 standard library.
 
+![hwtop screenshot](screenshot.png)
+
 ## Features
 
 - RAM + swap, CPU total and per-core load with mini graphs, per-core temperatures
