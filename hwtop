@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""hwtop 2.2 - RAM / CPU / GPU / NPU + programmid, terminali enda värvidega.
+GPU: Intel xe (compute + video), Intel i915, AMD amdgpu. NPU: Intel NPU (intel_vpu). Puuduvad paneelid jäetakse ära.
+Protsessipõhine GPU/NPU ja kettatemperatuurid vajavad root'i -> käivitab end ise `sudo -n` kaudu (`--no-sudo` jätab vahele).
+Klahvid: q välja | +/- värskendus | r c g v n sorteeri (RAM, CPU, GPU compute, GPU video, NPU)
+         ↑↓ j k PgUp PgDn tühik Home End hiirerull - programmide nimekirja kerimine
+`hwtop --once` prindib ühe mõõtmise tekstina."""
+import curses, glob, os, re, sys, time, collections, subprocess, threading, shutil
+
+HIST = 1200
+L_BITS = (0x40, 0x04, 0x02, 0x01)
+R_BITS = (0x80, 0x20, 0x10, 0x08)
+NCPU = os.cpu_count() or 1
+TCK = os.sysconf("SC_CLK_TCK")
+PAGE = os.sysconf("SC_PAGE_SIZE")
+
+def rd(p, d=None):
+    try:
+        with open(p) as f: return f.read().strip()
+    except OSError: return d
+
+def rint(p, d=0):
+    try: return int(rd(p))
+    except (TypeError, ValueError): return d
+
+def cpuset(s):
+    out = []
+    for part in (s or "").split(","):
+        if "-" in part: a, b = part.split("-"); out += range(int(a), int(b) + 1)
+        elif part.strip(): out.append(int(part))
+    return set(out)
+
+PCORES = cpuset(rd("/sys/devices/cpu_core/cpus")); ECORES = cpuset(rd("/sys/devices/cpu_atom/cpus"))
+def ctype(i): return "P" if i in PCORES else "E" if i in ECORES else "C"
+CORE_ID = {i: rint(f"/sys/devices/system/cpu/cpu{i}/topology/core_id", i) for i in range(NCPU)}
+
+def cpu_times():
+    out = []
+    for l in open("/proc/stat"):
+        if not l.startswith("cpu"): break
+        v = list(map(int, l.split()[1:])); out.append((sum(v), v[3] + v[4]))
+    return out
+
+# ---------------------------------------------------------------- GPU taustad
+class GPU:
+    """Leiab GPU ja annab koormuse liikide kaupa: {"compute": %, "video": %} või {"GPU": %}."""
+    def __init__(self):
+        self.kind = None; self.parts = []; self.prev = {}; self.name = ""
+        for card in sorted(glob.glob("/sys/class/drm/card[0-9]")):
+            dev = f"{card}/device"; drv = os.path.basename(os.path.realpath(f"{dev}/driver")) if os.path.exists(f"{dev}/driver") else ""
+            if drv == "xe":
+                gts = sorted(glob.glob(f"{dev}/tile0/gt*"))
+                for g in gts:
+                    nm = rd(f"{g}/gtidle/name", "")
+                    label = {"rc": "compute", "mc": "video"}.get(nm.split("-")[-1], os.path.basename(g))
+                    self.parts.append((label, f"{g}/gtidle/idle_residency_ms", f"{g}/freq0/act_freq", f"{g}/freq0/max_freq"))
+                self.kind = "xe"; self.dev = dev; break
+            if drv == "i915":
+                for g in sorted(glob.glob(f"{card}/gt/gt*")):
+                    self.parts.append(("GPU" if not self.parts else os.path.basename(g), f"{g}/rc6_residency_ms", f"{g}/rps_act_freq_mhz", f"{g}/rps_max_freq_mhz"))
+                self.kind = "i915"; self.dev = dev; break
+            if drv == "amdgpu":
+                self.parts.append(("GPU", f"{dev}/gpu_busy_percent", f"{dev}/pp_dpm_sclk", None))
+                self.kind = "amdgpu"; self.dev = dev; break
+        self.hw = None
+        for h in glob.glob("/sys/class/hwmon/hwmon*"):
+            if rd(f"{h}/name") in ("amdgpu", "xe", "i915") and os.path.exists(f"{h}/temp1_input"): self.hw = h
+        self.t = time.monotonic()
+        for p in self.parts: self.prev[p[0]] = rint(p[1])
+
+    def sample(self):
+        t = time.monotonic(); dt = max(t - self.t, 1e-3); self.t = t; out = {}
+        for label, path, fpath, fmax in self.parts:
+            if self.kind == "amdgpu":
+                busy = float(rint(path)); fs = rd(fpath, "") or ""
+                m = re.search(r"(\d+)Mhz \*", fs); f = int(m.group(1)) if m else 0
+                fm = max([int(x) for x in re.findall(r"(\d+)Mhz", fs)] or [0])
+            else:
+                idle = rint(path); busy = max(0.0, min(100.0, 100.0 * (1 - (idle - self.prev[label]) / (dt * 1000)))); self.prev[label] = idle
+                f, fm = rint(fpath), rint(fmax)
+            out[label] = (busy, f, fm)
+        temp = rint(f"{self.hw}/temp1_input") / 1000 if self.hw else None
+        return out, temp
+
+class NPUdev:
+    def __init__(self):
+        self.p = next((d for d in glob.glob("/sys/class/accel/accel*/device") if os.path.exists(f"{d}/npu_busy_time_us")), None)
+        self.t = time.monotonic(); self.prev = rint(f"{self.p}/npu_busy_time_us") if self.p else 0
+    def sample(self):
+        if not self.p: return None
+        t = time.monotonic(); dt = max(t - self.t, 1e-3); self.t = t
+        nb = rint(f"{self.p}/npu_busy_time_us"); busy = max(0.0, min(100.0, (nb - self.prev) / (dt * 1e4))); self.prev = nb
+        return busy, rint(f"{self.p}/npu_current_frequency_mhz"), rint(f"{self.p}/npu_max_frequency_mhz"), rint(f"{self.p}/npu_memory_utilization") / 2**20
+
+# ---------------------------------------------------------------- temperatuurid
+HW_LABEL = (("acpitz", "board"), ("nvme", "NVMe"), ("r8169", "LAN"), ("igc", "LAN"), ("e1000e", "LAN"),
+            ("mt79", "WiFi"), ("iwlwifi", "WiFi"), ("ath1", "WiFi"), ("pch_", "PCH"), ("drivetemp", "disk"))
+
+class Temps:
+    def __init__(self, root):
+        self.disks = {}; self.root = root
+        if root and shutil.which("smartctl"): threading.Thread(target=self._disk_loop, daemon=True).start()
+
+    @staticmethod
+    def _smart_temp(out):
+        for l in out.splitlines():
+            f = l.split()
+            if len(f) >= 10 and f[0] in ("194", "190") and "Temp" in f[1]:
+                m = re.match(r"\d+", f[9])
+                if m: return int(m.group(0))
+        m = re.search(r"Current Drive Temperature:\s+(\d+)", out)
+        return int(m.group(1)) if m else None
+
+    def _disk_loop(self):
+        while True:
+            for dev in sorted(glob.glob("/sys/block/sd*")):
+                name = os.path.basename(dev)
+                for extra in ([], ["-d", "sat"]):
+                    try:
+                        r = subprocess.run(["smartctl", "-n", "standby", *extra, "-A", f"/dev/{name}"], capture_output=True, text=True, timeout=15)
+                    except Exception: break
+                    if r.returncode & 0x2 == 0 and "STANDBY" in r.stdout.upper() and "Temperature" not in r.stdout:
+                        self.disks[name] = "sleep"; break
+                    t = self._smart_temp(r.stdout)
+                    if t is not None: self.disks[name] = t; break
+            time.sleep(120)
+
+    def sample(self):
+        cpu = None; cores = {}; other = []
+        for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            n = rd(f"{h}/name", "")
+            if n in ("coretemp", "k10temp", "zenpower"):
+                for t in glob.glob(f"{h}/temp*_input"):
+                    lab = rd(t.replace("_input", "_label"), "") or ""; v = rint(t) / 1000
+                    if lab.startswith("Package") or lab in ("Tctl", "Tdie"): cpu = v
+                    elif lab.startswith("Core "): cores[int(lab.split()[1])] = v
+                continue
+            if n in ("amdgpu", "xe", "i915"): continue
+            for pre, lab in HW_LABEL:
+                if n.startswith(pre):
+                    v = rint(f"{h}/temp1_input") / 1000
+                    if v > 0 and lab not in [o[0] for o in other]: other.append((lab, v))
+                    break
+        for d, v in sorted(self.disks.items()):
+            other.append((d, v))
+        return cpu, cores, other
+
+# ---------------------------------------------------------------- programmid
+COMPUTE_CLS = {"rcs", "ccs", "render", "compute", "gfx", "comp"}
+VIDEO_CLS = {"vcs", "vecs", "video", "video-enhance", "dec", "enc", "vcn", "jpeg"}
+
+class Procs:
+    def __init__(self, root):
+        self.t = time.monotonic(); self.cpu = {}; self.gpu = {}; self.dstate = collections.Counter()
+        self.docker = {}; self.health = {}; self.docker_t = 0; self.root = root
+        self.gpu_mem = 0
+
+    def refresh_docker(self):
+        if time.monotonic() - self.docker_t < 10 or not shutil.which("docker"): return
+        self.docker_t = time.monotonic()
+        try:
+            out = subprocess.run(["docker", "ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.Status}}"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            self.docker = {}; self.health = {}
+            for l in out.splitlines():
+                cid, name, st = l.split("\t"); self.docker[cid] = name
+                self.health[name] = "unhealthy" if "(unhealthy)" in st else "ok"
+        except Exception: pass
+
+    def group(self, pid):
+        cg = rd(f"/proc/{pid}/cgroup", "") or ""
+        m = re.search(r"(?:docker-|docker/|libpod-)([0-9a-f]{12,64})", cg)
+        if m:
+            cid = m.group(1); return self.docker.get(cid, next((v for k, v in self.docker.items() if k.startswith(cid)), "ctr:" + cid[:8]))
+        if "/system.slice/" in cg:
+            u = cg.rsplit("/", 1)[-1]
+            if u.endswith(".service"): return u[:-8]
+        return (rd(f"/proc/{pid}/comm", "?") or "?")
+
+    def sample(self, npu_total):
+        self.refresh_docker()
+        t = time.monotonic(); dt = max(t - self.t, 1e-3); self.t = t
+        G = collections.defaultdict(lambda: {"ram": 0.0, "cpu": 0.0, "gc": 0.0, "gv": 0.0, "npu": 0.0, "d": 0, "npufd": False, "gmem": 0})
+        cpu_now = {}; gpu_now = {}; seen = set(); gmem = 0
+        for d in os.listdir("/proc"):
+            if not d.isdigit(): continue
+            try:
+                st = open(f"/proc/{d}/stat").read(); rest = st.rsplit(")", 1)[1].split()
+                state, ut, stt = rest[0], int(rest[11]), int(rest[12])
+                rss = int(open(f"/proc/{d}/statm").read().split()[1]) * PAGE
+            except (OSError, IndexError, ValueError): continue
+            if rss == 0 and state != "D": continue
+            name = self.group(d); g = G[name]; g["ram"] += rss
+            tot = ut + stt; cpu_now[d] = tot
+            if d in self.cpu: g["cpu"] += (tot - self.cpu[d]) / TCK / dt / NCPU * 100
+            key = (d, name); self.dstate[key] = self.dstate[key] + 1 if state == "D" else 0
+            if self.dstate[key] >= 3: g["d"] += 1
+            if not self.root: continue
+            try: fds = os.listdir(f"/proc/{d}/fd")
+            except OSError: continue
+            for fd in fds:
+                try: tgt = os.readlink(f"/proc/{d}/fd/{fd}")
+                except OSError: continue
+                if tgt.startswith("/dev/accel/"): g["npufd"] = True; continue
+                if not tgt.startswith("/dev/dri/"): continue
+                info = {}
+                try:
+                    for l in open(f"/proc/{d}/fdinfo/{fd}"):
+                        if l.startswith("drm-"): k, v = l.split(":", 1); info[k] = v.strip()
+                except OSError: continue
+                cl = (info.get("drm-pdev"), info.get("drm-client-id"))
+                if "drm-client-id" not in info or cl in seen: continue
+                seen.add(cl)
+                mem = 0
+                for k, v in info.items():                       # GPU mälu: kliendi objektid miinus jagatud
+                    if (k.startswith("drm-total-") and "cycles" not in k) or k.startswith("drm-memory-"):
+                        mem += kib(v)
+                    elif k.startswith("drm-shared-"): mem -= kib(v)
+                g["gmem"] += max(0, mem); gmem += max(0, mem)
+                for k, v in info.items():
+                    if k.startswith("drm-cycles-"):               # xe: tsüklid / kogutsüklid
+                        cls = k[11:]; T = info.get(f"drm-total-cycles-{cls}")
+                        if T is None: continue
+                        c, T = int(v.split()[0]), int(T.split()[0]); gpu_now[(cl, cls)] = (c, T)
+                        p = self.gpu.get((cl, cls))
+                        u = 100.0 * (c - p[0]) / (T - p[1]) if p and T > p[1] else 0.0
+                    elif k.startswith("drm-engine-") and not k.startswith("drm-engine-capacity"):   # i915/amdgpu: ns
+                        cls = k[11:]; ns = int(v.split()[0]); gpu_now[(cl, cls)] = (ns, t)
+                        p = self.gpu.get((cl, cls))
+                        cap = int((info.get(f"drm-engine-capacity-{cls}") or "1").split()[0]) or 1
+                        u = 100.0 * (ns - p[0]) / ((t - p[1]) * 1e9 * cap) if p and t > p[1] else 0.0
+                    else: continue
+                    u = max(0.0, min(100.0, u))
+                    if cls in COMPUTE_CLS: g["gc"] += u
+                    elif cls in VIDEO_CLS: g["gv"] += u
+        self.cpu = cpu_now; self.gpu = gpu_now; self.gpu_mem = gmem
+        for k in [k for k in self.dstate if k[0] not in cpu_now]: del self.dstate[k]
+        holders = [n for n in G if G[n]["npufd"]]
+        for n in holders: G[n]["npu"] = (npu_total or 0) / len(holders)
+        memtot = 0
+        for l in open("/proc/meminfo"):
+            if l.startswith("MemTotal:"): memtot = int(l.split()[1]) * 1024; break
+        out = []
+        for n, g in G.items():
+            g["gc"] = min(100.0, g["gc"]); g["gv"] = min(100.0, g["gv"])
+            rp = 100 * g["ram"] / memtot if memtot else 0
+            if g["d"] or self.health.get(n) == "unhealthy": status = "not responding"
+            elif g["cpu"] >= 50 or rp >= 30 or max(g["gc"], g["gv"], g["npu"]) >= 80: status = "hard on system"
+            else: status = "running"
+            out.append(dict(name=n, ram=g["ram"], ram_pct=rp, cpu=g["cpu"], gc=g["gc"], gv=g["gv"], gmem=g["gmem"],
+                            npu=g["npu"], npu_shared=len(holders) > 1, status=status))
+        return out
+
+def kib(v):
+    try:
+        num, *unit = v.split(); n = float(num); u = (unit[0] if unit else "B").upper()
+        return int(n * {"B": 1, "KIB": 1024, "MIB": 2**20, "GIB": 2**30}.get(u, 1))
+    except (ValueError, IndexError): return 0
+
+# ---------------------------------------------------------------- süsteem
+class Sampler:
+    def __init__(self):
+        self.root = os.geteuid() == 0
+        self.t = time.monotonic(); self.cpu = cpu_times()
+        self.gpu = GPU(); self.npu = NPUdev(); self.temps = Temps(self.root)
+        self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HIST))
+        self.procs = Procs(self.root); self.plist = []; self.pt = 0
+
+    def sample(self):
+        t = time.monotonic(); self.t = t
+        s = {}; c = cpu_times(); per = []
+        for (a, ai), (b, bi) in zip(self.cpu, c):
+            tot = b - a; per.append(100.0 * (1 - (bi - ai) / tot) if tot > 0 else 0.0)
+        self.cpu = c; s["cpu"] = per[0]; s["cores"] = per[1:]
+        s["core_mhz"] = [rint(f"/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq") // 1000 for i in range(len(per) - 1)]
+        s["cpu_mhz"] = sum(s["core_mhz"]) / max(1, len(s["core_mhz"]))
+        mi = {}
+        for l in open("/proc/meminfo"):
+            k, v = l.split(":"); mi[k] = int(v.split()[0])
+        s["mem"] = (mi["MemTotal"] - mi["MemAvailable"]) / 2**20, mi["MemTotal"] / 2**20
+        s["swap"] = (mi["SwapTotal"] - mi["SwapFree"]) / 2**20, mi["SwapTotal"] / 2**20
+        s["gpu"], s["gpu_temp"] = self.gpu.sample()
+        s["npu"] = self.npu.sample()
+        s["cpu_temp"], s["core_temp"], s["temps"] = self.temps.sample()
+        H = self.hist
+        H["cpu"].append(s["cpu"])
+        if s["npu"]: H["npu"].append(s["npu"][0])
+        for i, p in enumerate(s["cores"]): H[f"c{i}"].append(p)
+        for k, (busy, *_) in s["gpu"].items(): H["gpu_" + k].append(busy)
+        mu, mt = s["mem"]; H["mem"].append(100 * mu / mt if mt else 0)
+        if t - self.pt >= 1.9 or not self.plist:
+            self.plist = self.procs.sample(s["npu"][0] if s["npu"] else 0); self.pt = t
+        s["procs"] = self.plist; s["gpu_mem"] = self.procs.gpu_mem
+        return s
+
+def braille_cells(vals, width, height):
+    """Read tähemärkidena: [(märk, lahtri kõrgeim täpp 0..height*4)]. Värv saab olla ainult lahtri, mitte täpi kaupa."""
+    need = width * 2
+    v = list(vals)[-need:]; v = [0.0] * (need - len(v)) + v
+    lv = [max(0, min(height * 4, int(round(x / 100 * height * 4)))) for x in v]
+    for i, x in enumerate(v):
+        if x > 0.5 and lv[i] == 0: lv[i] = 1
+    rows = []
+    for r in range(height):
+        base = (height - 1 - r) * 4; line = []
+        for k in range(width):
+            a = max(0, min(4, lv[2 * k] - base)); b = max(0, min(4, lv[2 * k + 1] - base))
+            code = 0
+            for j in range(a): code |= L_BITS[j]
+            for j in range(b): code |= R_BITS[j]
+            line.append((chr(0x2800 + code), base + max(a, b)) if code else (" ", 0))
+        rows.append(line)
+    return rows
+
+# roheline -> kollane -> punane (xterm-256); 8-värvilises terminalis 3 tooni
+GRAD256 = [40, 76, 112, 148, 184, 220, 214, 208, 202, 196]
+BTN4 = getattr(curses, "BUTTON4_PRESSED", 0x10000); BTN5 = getattr(curses, "BUTTON5_PRESSED", 0x200000)
+
+SORTS = {"r": "ram", "c": "cpu", "g": "gc", "v": "gv", "n": "npu"}
+def fmem(b): return f"{b/2**30:.1f} GB" if b >= 2**30 else f"{b/2**20:.0f} MB"
+
+def text_once(smp):
+    time.sleep(1); smp.pt = 0; smp.sample(); time.sleep(2); smp.pt = 0; s = smp.sample()
+    mu, mt = s["mem"]
+    print(f"RAM          {100*mu/mt:5.1f}%  {mu:.1f}/{mt:.1f} GB  swap {s['swap'][0]:.1f}/{s['swap'][1]:.1f} GB")
+    print(f"CPU          {s['cpu']:5.1f}%  {s['cpu_mhz']:.0f} MHz  " + (f"{s['cpu_temp']:.0f}°C  " if s["cpu_temp"] else "") +
+          "  ".join(f"{ctype(i)}{i}:{p:.0f}%" for i, p in enumerate(s["cores"])))
+    for k, (busy, f, fm) in s["gpu"].items(): print(f"GPU {k:8s} {busy:5.1f}%  {f}/{fm} MHz")
+    if s["gpu"]: print(f"GPU mem      {fmem(s['gpu_mem'])}" + (f"  {s['gpu_temp']:.0f}°C" if s["gpu_temp"] else ""))
+    if s["npu"]: print(f"NPU          {s['npu'][0]:5.1f}%  {s['npu'][1]}/{s['npu'][2]} MHz  mem {s['npu'][3]:.0f} MB")
+    print("Temp         " + "  ".join(f"{l} {t}°C" if isinstance(t, str) else f"{l} {t:.0f}°C" for l, t in s["temps"]))
+    print(f"\n{'Program':24s} {'RAM':>6s} {'CPU':>6s} {'GPUc':>6s} {'GPUv':>6s} {'GPUmem':>8s} {'NPU':>6s}  status")
+    for p in sorted(s["procs"], key=lambda p: -p["ram"])[:15]:
+        print(f"{p['name'][:24]:24s} {p['ram_pct']:5.1f}% {p['cpu']:5.1f}% {p['gc']:5.1f}% {p['gv']:5.1f}% {fmem(p['gmem']) if p['gmem'] else '':>8s} {p['npu']:5.1f}%  {p['status']}")
+
+# ---------------------------------------------------------------- joonistamine
+def main(scr):
+    curses.curs_set(0); scr.nodelay(True)
+    curses.start_color(); curses.use_default_colors()
+    curses.init_pair(2, curses.COLOR_YELLOW, -1); curses.init_pair(3, curses.COLOR_RED, -1)
+    NORM = curses.A_NORMAL; BOLD = curses.A_BOLD; DIM = curses.A_DIM
+    if curses.COLORS >= 256 and curses.COLOR_PAIRS > 10 + len(GRAD256):
+        grad = []
+        for i, c in enumerate(GRAD256): curses.init_pair(10 + i, c, -1); grad.append(curses.color_pair(10 + i))
+    else:
+        curses.init_pair(10, curses.COLOR_GREEN, -1)
+        grad = [curses.color_pair(10)] * 5 + [curses.color_pair(2)] * 3 + [curses.color_pair(3)] * 2
+    def gcol(f): return grad[max(0, min(len(grad) - 1, int(f * len(grad))))]
+    def lvl(p): return curses.color_pair(3) if p >= 85 else curses.color_pair(2) if p >= 50 else NORM
+    def tlvl(t): return curses.color_pair(3) if t >= 90 else curses.color_pair(2) if t >= 75 else NORM
+    try: curses.mousemask(BTN4 | BTN5); curses.mouseinterval(0)
+    except curses.error: pass
+    smp = Sampler(); time.sleep(0.3)
+    st = {"interval": 1.0, "sort": "r", "off": 0, "page": 1}
+    host = os.uname().nodename
+
+    def draw(s):
+        scr.erase(); H, W = scr.getmaxyx()
+        if H < 22 or W < 70:
+            try: scr.addstr(0, 0, "hwtop: aken liiga väike (min 70x22)"[: W - 1])
+            except curses.error: pass
+            scr.refresh(); return
+
+        def put(y, x, txt, attr=NORM):
+            if 0 <= y < H and 0 <= x < W:
+                try: scr.addstr(y, x, txt[: max(0, W - x - (1 if y == H - 1 else 0))], attr)
+                except curses.error: pass
+
+        def cells(y, x, line, top):
+            run, ra = "", None
+            for ch, lv in line:
+                at = gcol(lv / top) if lv else NORM
+                if at != ra and run: put(y, x, run, ra); x += len(run); run = ""
+                run += ch; ra = at
+            if run: put(y, x, run, ra)
+
+        def graph(y, x, key, w, h):
+            for r, line in enumerate(braille_cells(smp.hist[key], w, h)): cells(y + r, x, line, h * 4)
+
+        def pct(y, x, v, w=6, attr=NORM): put(y, x, f"{v:{w-1}.0f}%", lvl(v) | attr)
+
+        def title(y, x, name, v, info="", temp=None):
+            put(y, x, name, BOLD); pct(y, x + 13, v, 6, BOLD)
+            xx = x + 21
+            if info: put(y, xx, info, DIM); xx += len(info) + 3
+            if temp is not None: put(y, xx, f"{temp:.0f}°C", tlvl(temp))
+
+        L, R = 0, W - 1; mid = W // 2; x0 = L + 2; xr = mid + 2
+        gw_full = R - x0 - 1; gw_half = mid - x0 - 1; gw_right = R - xr - 1
+        gkeys = list(s["gpu"].keys())
+        rows = ["ram", "cpu"] + (["gpu"] if gkeys else []) + (["npu"] if s["npu"] else [])
+        ncore = len(s["cores"])
+        procs = sorted(s["procs"], key=lambda p: -p[SORTS[st["sort"]]])
+        min_rows = max(6, H // 4)
+        fixed = 2 + 2 * len(rows) + 2
+        g = max(2, min(8, (H - fixed - min_rows) // len(rows)))
+
+        put(0, L, "╭" + "─" * (R - L - 1) + "╮")
+        hdr = f" hwtop · {host} · {time.strftime('%H:%M:%S')} · {st['interval']:g}s "
+        put(0, L + 2, hdr, BOLD)
+        tstr = []
+        for l, v in s["temps"]:
+            tstr += [(f"{l} ", DIM), ("sleep" if v == "sleep" else f"{v:.0f}°", DIM if v == "sleep" else tlvl(v)), ("  ", NORM)]
+        xx = max(L + 2 + len(hdr) + 2, R - 1 - sum(len(a) for a, _ in tstr))
+        for a, at in tstr: put(0, xx, a, at); xx += len(a)
+        for yy in range(1, H - 1): put(yy, L, "│"); put(yy, R, "│")
+        put(H - 1, L, "╰" + "─" * (R - L - 1))
+        try: scr.insstr(H - 1, R, "╯")
+        except curses.error: pass
+        keys = " q välja · +/- sagedus · sort r c g v n · ↑↓ PgUp PgDn kerimine "
+        if len(keys) > W - 20: keys = " q · +/- · r c g v n · ↑↓ "
+        put(H - 1, R - len(keys) - 1, keys, DIM)
+
+        def hline(y, ch=None):
+            put(y, L, "├" + "─" * (R - L - 1) + "┤")
+            if ch: put(y, mid, ch)
+
+        y = 1
+        for ri, row in enumerate(rows):
+            split = row == "cpu" or (row == "gpu" and len(gkeys) > 1)
+            if row == "ram":
+                mu, mt = s["mem"]; su, sw_ = s["swap"]
+                title(y, x0, "RAM", 100 * mu / mt if mt else 0, f"{mu:.1f} / {mt:.1f} GB   swap {su:.1f} / {sw_:.1f} GB")
+                graph(y + 1, x0, "mem", gw_full, g)
+            elif row == "cpu":
+                title(y, x0, "CPU", s["cpu"], f"{s['cpu_mhz']:.0f} MHz", s["cpu_temp"])
+                graph(y + 1, x0, "cpu", gw_half, g)
+                ids = sorted(range(ncore), key=lambda i: (ctype(i) != "P", i))
+                per = g + 1; ccols = max(1, (ncore + per - 1) // per); per = (ncore + ccols - 1) // ccols; colw = (gw_right + 1) // ccols
+                for n, i in enumerate(ids):
+                    r, col = n % per, n // per
+                    yy = y + r; xx = xr + col * colw; p = s["cores"][i]; ct = s["core_temp"].get(CORE_ID.get(i))
+                    put(yy, xx, f"{ctype(i)}{i}", BOLD); pct(yy, xx + 4, p, 5)
+                    off = 10
+                    if ct is not None and colw >= 22: put(yy, xx + off, f"{ct:3.0f}°", tlvl(ct) | DIM); off += 5
+                    sw = colw - off - 2
+                    if sw >= 3: cells(yy, xx + off, braille_cells(smp.hist[f"c{i}"], sw, 1)[0], 4)
+            elif row == "gpu":
+                mem = f"   mem {fmem(s['gpu_mem'])}" if smp.root and s["gpu_mem"] else ""
+                for k, (xx, w) in zip(gkeys[:2], ((x0, gw_half if split else gw_full), (xr, gw_right))):
+                    busy, f, fm = s["gpu"][k]
+                    title(y, xx, "GPU" if k == "GPU" else f"GPU {k}", busy,
+                          (f"{f}/{fm} MHz" if fm else (f"{f} MHz" if f else "")) + (mem if xx == x0 else ""),
+                          s["gpu_temp"] if xx == x0 else None)
+                    graph(y + 1, xx, "gpu_" + k, w, g)
+            elif row == "npu":
+                b, f, fm, m = s["npu"]
+                title(y, x0, "NPU", b, f"{f}/{fm} MHz   mem {m:.0f} MB")
+                graph(y + 1, x0, "npu", gw_full, g)
+            if split:
+                for yy in range(y, y + 1 + g): put(yy, mid, "│")
+            y += 1 + g
+            nxt = rows[ri + 1] if ri + 1 < len(rows) else None
+            nsplit = nxt == "cpu" or (nxt == "gpu" and len(gkeys) > 1)
+            hline(y, "┼" if split and nsplit else "┴" if split else "┬" if nsplit else None); y += 1
+
+        # -- programmid (keritav)
+        cols = [("Programs", 0, None), ("RAM", 30, "ram"), ("CPU", 47, "cpu")]
+        if gkeys:
+            cols += [("GPU compute", 57, "gc"), ("GPU video", 70, "gv")] if len(gkeys) > 1 else [("GPU", 57, "gc")]
+            cols += [("GPU mem", 82 if len(gkeys) > 1 else 69, None)]
+        if s["npu"]: cols += [("NPU", cols[-1][1] + 11, "npu")]
+        cols += [("", cols[-1][1] + 10, None)]
+        scale = min(1.6, max(1.0, (gw_full - 22) / cols[-1][1]))
+        cx = [x0 + int(c[1] * scale) for c in cols]
+        for (lab, _, k), xx in zip(cols, cx):
+            on = k == SORTS[st["sort"]]
+            put(y, xx, lab + (" ↓" if on else ""), BOLD | (curses.A_UNDERLINE if on else 0))
+        y += 2
+        bottom = H - 2 if not smp.root else H - 1
+        vis = max(1, bottom - y); total = len(procs)
+        st["off"] = max(0, min(st["off"], total - vis)); st["page"] = vis; off = st["off"]
+        y0 = y
+        for p in procs[off:off + vis]:
+            for (lab, _, k), xx in zip(cols, cx):
+                if lab == "Programs": put(y, xx, p["name"][: cx[1] - cx[0] - 1])
+                elif lab == "RAM":
+                    put(y, xx, f"{p['ram_pct']:4.1f}%", lvl(p["ram_pct"]))
+                    put(y, xx + 6, f"{fmem(p['ram']):>8s}", DIM)
+                elif lab == "GPU mem": put(y, xx, fmem(p["gmem"]) if p["gmem"] >= 2**20 else "  –", DIM)
+                elif k in ("cpu", "gc", "gv", "npu"):
+                    v = p[k]; txt = f"{v:5.1f}%" + ("~" if k == "npu" and p["npu_shared"] and v else "")
+                    put(y, xx, txt, lvl(v) if v >= 0.05 else DIM)
+                elif lab == "":
+                    stt = p["status"]; at = curses.color_pair(3) if stt == "not responding" else curses.color_pair(2) if stt == "hard on system" else DIM
+                    put(y, xx, "●", at | BOLD); put(y, xx + 2, stt, at)
+            y += 1
+        if total > vis:                          # kerimisriba paremas servas + asukoht alumises servas
+            th = max(1, vis * vis // total); tp = y0 + (vis - th) * off // max(1, total - vis)
+            for yy in range(y0, y0 + vis): put(yy, R, "┃" if tp <= yy < tp + th else "│", BOLD if tp <= yy < tp + th else DIM)
+            put(H - 1, L + 2, f" {off + 1}–{min(total, off + vis)} / {total} ", DIM)
+        if not smp.root:
+            put(H - 2, x0, "GPU/NPU programmi kaupa ja kettatemperatuurid vajavad root'i (käivita ilma --no-sudo)", DIM)
+        scr.refresh()
+
+    s = smp.sample(); nxt = time.monotonic() + st["interval"]
+    while True:
+        draw(s)
+        redraw = False
+        while not redraw:
+            if time.monotonic() >= nxt:
+                s = smp.sample(); nxt = time.monotonic() + st["interval"]; break
+            ch = scr.getch()
+            if ch == -1: time.sleep(0.03); continue
+            redraw = True
+            if ch in (ord("q"), ord("Q"), 27): return
+            elif ch == ord("+"): st["interval"] = max(0.25, st["interval"] / 2); nxt = min(nxt, time.monotonic() + st["interval"])
+            elif ch == ord("-"): st["interval"] = min(5.0, st["interval"] * 2)
+            elif 0 < ch < 256 and chr(ch) in SORTS: st["sort"] = chr(ch); st["off"] = 0
+            elif ch in (curses.KEY_UP, ord("k")): st["off"] -= 1
+            elif ch in (curses.KEY_DOWN, ord("j")): st["off"] += 1
+            elif ch == curses.KEY_PPAGE: st["off"] -= st["page"]
+            elif ch in (curses.KEY_NPAGE, ord(" ")): st["off"] += st["page"]
+            elif ch == curses.KEY_HOME: st["off"] = 0
+            elif ch == curses.KEY_END: st["off"] = 10**6
+            elif ch == curses.KEY_MOUSE:
+                try:
+                    _, _, _, _, bs = curses.getmouse()
+                    if bs & BTN4: st["off"] -= 3
+                    elif bs & BTN5: st["off"] += 3
+                except curses.error: pass
+            elif ch == curses.KEY_RESIZE: pass
+            else: redraw = False
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if os.geteuid() != 0 and "--no-sudo" not in args:
+        try:
+            if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+                os.execvp("sudo", ["sudo", "-n", sys.executable, os.path.abspath(__file__), *args])
+        except FileNotFoundError: pass
+    if "--once" in args: text_once(Sampler())
+    else:
+        os.environ.setdefault("ESCDELAY", "25")
+        try: curses.wrapper(main)
+        except KeyboardInterrupt: pass
