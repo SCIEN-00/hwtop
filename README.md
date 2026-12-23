@@ -1,6 +1,6 @@
 # hwtop
 
-Terminal monitor for small Linux home servers: RAM, CPU (per core, P/E cores, temperatures), GPU (compute + video engines, GPU memory), NPU, and a per-program table grouped by Docker container / systemd service.
+Terminal monitor for small Linux home servers: RAM, CPU (per core, P/E cores, temperatures), GPU (compute + video engines, GPU memory), NPU, network download/upload, and a per-program table grouped by Docker container / systemd service.
 
 Single Python file, no dependencies beyond the Python 3 standard library.
 
@@ -11,6 +11,7 @@ Single Python file, no dependencies beyond the Python 3 standard library.
 - RAM + swap, CPU total and per-core load with mini graphs, per-core temperatures
 - GPU load split into compute and video (Intel `xe`), GPU memory per program
 - Intel NPU load, frequency and memory (`intel_vpu`)
+- Network download / upload speed of physical interfaces (Docker, veth and VPN interfaces excluded), auto-scaled graphs
 - Temperatures: board, NVMe, LAN, Wi-Fi, SATA/USB disks (via `smartctl`, sleeping disks are not woken up)
 - Program table grouped by Docker container, systemd service or process name; columns for RAM, CPU, GPU compute, GPU video, GPU memory, NPU and a status (`running` / `hard on system` / `not responding`)
 - Graphs use a green → yellow → red gradient (256 colours, falls back to 8); everything else uses the terminal's own colours
@@ -28,6 +29,7 @@ UI text is in Estonian.
 | GPU | Intel `xe` (compute + video), Intel `i915`, AMD `amdgpu` |
 | GPU per program | drivers with DRM fdinfo stats (`xe`, `i915`, `amdgpu`) |
 | NPU | Intel NPU (`intel_vpu`) |
+| Network | any Linux (physical interfaces) |
 | Not supported | NVIDIA, macOS, Windows |
 
 ## Install

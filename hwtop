@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hwtop 2.2 - RAM / CPU / GPU / NPU + programmid, terminali enda värvidega.
+"""hwtop 2.3 - RAM / CPU / GPU / NPU / võrk + programmid, terminali enda värvidega.
 GPU: Intel xe (compute + video), Intel i915, AMD amdgpu. NPU: Intel NPU (intel_vpu). Puuduvad paneelid jäetakse ära.
 Protsessipõhine GPU/NPU ja kettatemperatuurid vajavad root'i -> käivitab end ise `sudo -n` kaudu (`--no-sudo` jätab vahele).
 Klahvid: q välja | +/- värskendus | r c g v n sorteeri (RAM, CPU, GPU compute, GPU video, NPU)
@@ -91,6 +91,43 @@ class NPUdev:
         t = time.monotonic(); dt = max(t - self.t, 1e-3); self.t = t
         nb = rint(f"{self.p}/npu_busy_time_us"); busy = max(0.0, min(100.0, (nb - self.prev) / (dt * 1e4))); self.prev = nb
         return busy, rint(f"{self.p}/npu_current_frequency_mhz"), rint(f"{self.p}/npu_max_frequency_mhz"), rint(f"{self.p}/npu_memory_utilization") / 2**20
+
+# ---------------------------------------------------------------- võrk
+class Net:
+    """Füüsiliste liideste (millel on /device) liiklus kokku; docker/veth/tailscale/lo jäävad välja."""
+    def __init__(self):
+        self.ifs = sorted(os.path.basename(p) for p in glob.glob("/sys/class/net/*") if os.path.exists(f"{p}/device"))
+        self.t = time.monotonic(); self.prev = self._read()
+    def _read(self):
+        return (sum(rint(f"/sys/class/net/{i}/statistics/rx_bytes") for i in self.ifs),
+                sum(rint(f"/sys/class/net/{i}/statistics/tx_bytes") for i in self.ifs))
+    def sample(self):
+        if not self.ifs: return None
+        t = time.monotonic(); dt = max(t - self.t, 1e-3); self.t = t
+        rx, tx = self._read(); r = (max(0, rx - self.prev[0]) / dt, max(0, tx - self.prev[1]) / dt); self.prev = (rx, tx)
+        up = [(i, rint(f"/sys/class/net/{i}/speed", 0)) for i in self.ifs if rd(f"/sys/class/net/{i}/operstate") == "up"]
+        return r[0], r[1], up
+
+def fbit(Bps):
+    b = Bps * 8
+    if b >= 1e9: return f"{b/1e9:.2f} Gbit/s"
+    if b >= 1e6: return f"{b/1e6:.1f} Mbit/s"
+    if b >= 1e3: return f"{b/1e3:.0f} kbit/s"
+    return f"{b:.0f} bit/s"
+
+def fscale(bits):
+    for d, u in ((1e9, "Gbit/s"), (1e6, "Mbit/s"), (1e3, "kbit/s")):
+        if bits >= d: return f"{bits/d:g} {u}"
+    return f"{bits:g} bit/s"
+
+def nice_ceil(bits, lo=1e5):
+    """Väikseim 1/2/5 x 10^n, mis on >= bits (graafiku skaala)."""
+    c = lo
+    while c < bits:
+        for m in (2, 2.5, 2):
+            c *= m
+            if c >= bits: break
+    return c
 
 # ---------------------------------------------------------------- temperatuurid
 HW_LABEL = (("acpitz", "board"), ("nvme", "NVMe"), ("r8169", "LAN"), ("igc", "LAN"), ("e1000e", "LAN"),
@@ -262,7 +299,7 @@ class Sampler:
     def __init__(self):
         self.root = os.geteuid() == 0
         self.t = time.monotonic(); self.cpu = cpu_times()
-        self.gpu = GPU(); self.npu = NPUdev(); self.temps = Temps(self.root)
+        self.gpu = GPU(); self.npu = NPUdev(); self.net = Net(); self.temps = Temps(self.root)
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HIST))
         self.procs = Procs(self.root); self.plist = []; self.pt = 0
 
@@ -281,9 +318,11 @@ class Sampler:
         s["swap"] = (mi["SwapTotal"] - mi["SwapFree"]) / 2**20, mi["SwapTotal"] / 2**20
         s["gpu"], s["gpu_temp"] = self.gpu.sample()
         s["npu"] = self.npu.sample()
+        s["net"] = self.net.sample()
         s["cpu_temp"], s["core_temp"], s["temps"] = self.temps.sample()
         H = self.hist
         H["cpu"].append(s["cpu"])
+        if s["net"]: H["net_rx"].append(s["net"][0]); H["net_tx"].append(s["net"][1])
         if s["npu"]: H["npu"].append(s["npu"][0])
         for i, p in enumerate(s["cores"]): H[f"c{i}"].append(p)
         for k, (busy, *_) in s["gpu"].items(): H["gpu_" + k].append(busy)
@@ -327,6 +366,7 @@ def text_once(smp):
           "  ".join(f"{ctype(i)}{i}:{p:.0f}%" for i, p in enumerate(s["cores"])))
     for k, (busy, f, fm) in s["gpu"].items(): print(f"GPU {k:8s} {busy:5.1f}%  {f}/{fm} MHz")
     if s["gpu"]: print(f"GPU mem      {fmem(s['gpu_mem'])}" + (f"  {s['gpu_temp']:.0f}°C" if s["gpu_temp"] else ""))
+    if s["net"]: print(f"NET          ↓ {fbit(s['net'][0])}  ↑ {fbit(s['net'][1])}  " + "  ".join(f"{i} {sp} Mbit/s" if sp > 0 else i for i, sp in s["net"][2]))
     if s["npu"]: print(f"NPU          {s['npu'][0]:5.1f}%  {s['npu'][1]}/{s['npu'][2]} MHz  mem {s['npu'][3]:.0f} MB")
     print("Temp         " + "  ".join(f"{l} {t}°C" if isinstance(t, str) else f"{l} {t:.0f}°C" for l, t in s["temps"]))
     print(f"\n{'Program':24s} {'RAM':>6s} {'CPU':>6s} {'GPUc':>6s} {'GPUv':>6s} {'GPUmem':>8s} {'NPU':>6s}  status")
@@ -388,7 +428,7 @@ def main(scr):
         L, R = 0, W - 1; mid = W // 2; x0 = L + 2; xr = mid + 2
         gw_full = R - x0 - 1; gw_half = mid - x0 - 1; gw_right = R - xr - 1
         gkeys = list(s["gpu"].keys())
-        rows = ["ram", "cpu"] + (["gpu"] if gkeys else []) + (["npu"] if s["npu"] else [])
+        rows = ["ram", "cpu"] + (["gpu"] if gkeys else []) + (["npu"] if s["npu"] else []) + (["net"] if s["net"] else [])
         ncore = len(s["cores"])
         procs = sorted(s["procs"], key=lambda p: -p[SORTS[st["sort"]]])
         min_rows = max(6, H // 4)
@@ -417,7 +457,7 @@ def main(scr):
 
         y = 1
         for ri, row in enumerate(rows):
-            split = row == "cpu" or (row == "gpu" and len(gkeys) > 1)
+            split = row in ("cpu", "net") or (row == "gpu" and len(gkeys) > 1)
             if row == "ram":
                 mu, mt = s["mem"]; su, sw_ = s["swap"]
                 title(y, x0, "RAM", 100 * mu / mt if mt else 0, f"{mu:.1f} / {mt:.1f} GB   swap {su:.1f} / {sw_:.1f} GB")
@@ -443,6 +483,15 @@ def main(scr):
                           (f"{f}/{fm} MHz" if fm else (f"{f} MHz" if f else "")) + (mem if xx == x0 else ""),
                           s["gpu_temp"] if xx == x0 else None)
                     graph(y + 1, xx, "gpu_" + k, w, g)
+            elif row == "net":
+                rx, tx, up = s["net"]
+                ifs = "  ".join(f"{i} {sp/1000:g}G" if sp >= 1000 else f"{i} {sp}M" if sp > 0 else i for i, sp in up)
+                for nm, key, v, xx, w, extra in (("Download ↓", "net_rx", rx, x0, gw_half, ifs), ("Upload ↑", "net_tx", tx, xr, gw_right, "")):
+                    vals = list(smp.hist[key])[-w * 2:]
+                    top = nice_ceil(max(vals or [0]) * 8)
+                    put(y, xx, nm, BOLD); put(y, xx + 13, fbit(v), BOLD)
+                    put(y, xx + 28, f"skaala {fscale(top)}" + (f"   {extra}" if extra else ""), DIM)
+                    for r, line in enumerate(braille_cells([b * 8 / top * 100 for b in vals], w, g)): cells(y + 1 + r, xx, line, g * 4)
             elif row == "npu":
                 b, f, fm, m = s["npu"]
                 title(y, x0, "NPU", b, f"{f}/{fm} MHz   mem {m:.0f} MB")
@@ -451,7 +500,7 @@ def main(scr):
                 for yy in range(y, y + 1 + g): put(yy, mid, "│")
             y += 1 + g
             nxt = rows[ri + 1] if ri + 1 < len(rows) else None
-            nsplit = nxt == "cpu" or (nxt == "gpu" and len(gkeys) > 1)
+            nsplit = nxt in ("cpu", "net") or (nxt == "gpu" and len(gkeys) > 1)
             hline(y, "┼" if split and nsplit else "┴" if split else "┬" if nsplit else None); y += 1
 
         # -- programmid (keritav)
