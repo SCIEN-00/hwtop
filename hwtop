@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hwtop 2.3 - RAM / CPU / GPU / NPU / võrk + programmid, terminali enda värvidega.
+"""hwtop 2.5 - RAM / CPU / GPU / NPU / võrk + programmid, terminali enda värvidega.
 GPU: Intel xe (compute + video), Intel i915, AMD amdgpu. NPU: Intel NPU (intel_vpu). Puuduvad paneelid jäetakse ära.
 Protsessipõhine GPU/NPU ja kettatemperatuurid vajavad root'i -> käivitab end ise `sudo -n` kaudu (`--no-sudo` jätab vahele).
 Klahvid: q välja | +/- värskendus | r c g v n sorteeri (RAM, CPU, GPU compute, GPU video, NPU)
@@ -394,16 +394,21 @@ def main(scr):
     st = {"interval": 1.0, "sort": "r", "off": 0, "page": 1}
     host = os.uname().nodename
 
+    NARROW_W = 100      # sellest kitsamas aknas lähevad kõrvuti paneelid üksteise alla
+    MIN_W, MIN_H = 40, 12
+
     def draw(s):
         scr.erase(); H, W = scr.getmaxyx()
-        if H < 22 or W < 70:
-            try: scr.addstr(0, 0, "hwtop: aken liiga väike (min 70x22)"[: W - 1])
+        if H < MIN_H or W < MIN_W:
+            try: scr.addstr(0, 0, f"hwtop: aken liiga väike (min {MIN_W}x{MIN_H})"[: W - 1])
             except curses.error: pass
             scr.refresh(); return
 
-        def put(y, x, txt, attr=NORM):
+        def put(y, x, txt, attr=NORM, lim=None):
             if 0 <= y < H and 0 <= x < W:
-                try: scr.addstr(y, x, txt[: max(0, W - x - (1 if y == H - 1 else 0))], attr)
+                end = W - (1 if y == H - 1 else 0)
+                if lim is not None: end = min(end, lim)
+                try: scr.addstr(y, x, txt[: max(0, end - x)], attr)
                 except curses.error: pass
 
         def cells(y, x, line, top):
@@ -414,139 +419,175 @@ def main(scr):
                 run += ch; ra = at
             if run: put(y, x, run, ra)
 
-        def graph(y, x, key, w, h):
-            for r, line in enumerate(braille_cells(smp.hist[key], w, h)): cells(y + r, x, line, h * 4)
+        def graph(y, x, key, w, h, vals=None):
+            for r, line in enumerate(braille_cells(smp.hist[key] if vals is None else vals, w, h)): cells(y + r, x, line, h * 4)
 
-        def pct(y, x, v, w=6, attr=NORM): put(y, x, f"{v:{w-1}.0f}%", lvl(v) | attr)
+        def title(y, x, w, name, v, info="", temp=None, val=None):
+            lim = x + w
+            put(y, x, name, BOLD, lim)
+            if val is None: put(y, x + 13, f"{v:5.0f}%", lvl(v) | BOLD, lim); xx = x + 21
+            else: put(y, x + 13, val, BOLD, lim); xx = x + 15 + len(val)
+            if info: put(y, xx, info, DIM, lim); xx += len(info) + 3
+            if temp is not None: put(y, xx, f"{temp:.0f}°C", tlvl(temp), lim)
 
-        def title(y, x, name, v, info="", temp=None):
-            put(y, x, name, BOLD); pct(y, x + 13, v, 6, BOLD)
-            xx = x + 21
-            if info: put(y, xx, info, DIM); xx += len(info) + 3
-            if temp is not None: put(y, xx, f"{temp:.0f}°C", tlvl(temp))
+        gkeys = list(s["gpu"].keys())
+        ncore = len(s["cores"])
+
+        def panel(kind, y, x, w, g):
+            if kind == "ram":
+                mu, mt = s["mem"]; su, sw_ = s["swap"]
+                title(y, x, w, "RAM", 100 * mu / mt if mt else 0, f"{mu:.1f} / {mt:.1f} GB   swap {su:.1f} / {sw_:.1f} GB")
+                graph(y + 1, x, "mem", w, g)
+            elif kind == "cpu":
+                title(y, x, w, "CPU", s["cpu"], f"{s['cpu_mhz']:.0f} MHz", s["cpu_temp"])
+                graph(y + 1, x, "cpu", w, g)
+            elif kind == "cores":
+                ids = sorted(range(ncore), key=lambda i: (ctype(i) != "P", i))
+                per = g + 1; ccols = max(1, (ncore + per - 1) // per); per = (ncore + ccols - 1) // ccols; colw = (w + 1) // ccols
+                for n, i in enumerate(ids):
+                    r, col = n % per, n // per
+                    yy = y + r; xx = x + col * colw; p = s["cores"][i]; ct = s["core_temp"].get(CORE_ID.get(i))
+                    lim = xx + colw - 1
+                    put(yy, xx, f"{ctype(i)}{i}", BOLD, lim); put(yy, xx + 4, f"{p:4.0f}%", lvl(p), lim)
+                    off = 10
+                    if ct is not None and colw >= 22: put(yy, xx + off, f"{ct:3.0f}°", tlvl(ct) | DIM); off += 5
+                    sw = colw - off - 2
+                    if sw >= 3: cells(yy, xx + off, braille_cells(smp.hist[f"c{i}"], sw, 1)[0], 4)
+            elif kind.startswith("gpu:"):
+                k = kind[4:]; busy, f, fm = s["gpu"][k]; first = k == gkeys[0]
+                mem = f"   mem {fmem(s['gpu_mem'])}" if first and smp.root and s["gpu_mem"] else ""
+                title(y, x, w, "GPU" if k == "GPU" else f"GPU {k}", busy,
+                      (f"{f}/{fm} MHz" if fm else (f"{f} MHz" if f else "")) + mem, s["gpu_temp"] if first else None)
+                graph(y + 1, x, "gpu_" + k, w, g)
+            elif kind == "npu":
+                b, f, fm, m = s["npu"]
+                title(y, x, w, "NPU", b, f"{f}/{fm} MHz   mem {m:.0f} MB")
+                graph(y + 1, x, "npu", w, g)
+            elif kind in ("net_rx", "net_tx"):
+                rx, tx, up = s["net"]; rxk = kind == "net_rx"
+                vals = list(smp.hist[kind])[-w * 2:]; top = nice_ceil(max(vals or [0]) * 8)
+                ifs = "  ".join(f"{i} {sp/1000:g}G" if sp >= 1000 else f"{i} {sp}M" if sp > 0 else i for i, sp in up)
+                title(y, x, w, "Download ↓" if rxk else "Upload ↑", 0, f"skaala {fscale(top)}" + (f"   {ifs}" if rxk and ifs else ""),
+                      val=fbit(rx if rxk else tx))
+                graph(y + 1, x, kind, w, g, [b * 8 / top * 100 for b in vals])
+
+        # -- paneelide read: lai aken = paarid kõrvuti, kitsas = kõik üksteise all
+        pairs = [["ram"], ["cpu", "cores"]]
+        if gkeys: pairs.append([f"gpu:{k}" for k in gkeys[:2]])
+        if s["npu"]: pairs.append(["npu"])
+        if s["net"]: pairs.append(["net_rx", "net_tx"])
+        narrow = W < NARROW_W
+        rows = [[k] for r in pairs for k in r] if narrow else pairs
+        min_rows = max(3, H // 5)
+        drop = ["npu", "net_tx", "net_rx", "cores", f"gpu:{gkeys[1]}" if len(gkeys) > 1 else "-", f"gpu:{gkeys[0]}" if gkeys else "-"]
+        while True:
+            g = (H - 4 - min_rows - 2 * len(rows)) // len(rows)
+            if g >= 2: break
+            nxt = next((d for d in drop if any(d in r for r in rows)), None)
+            if nxt is None: break
+            rows = [r for r in rows if nxt not in r]
+        g = max(1, min(8, g))
 
         L, R = 0, W - 1; mid = W // 2; x0 = L + 2; xr = mid + 2
         gw_full = R - x0 - 1; gw_half = mid - x0 - 1; gw_right = R - xr - 1
-        gkeys = list(s["gpu"].keys())
-        rows = ["ram", "cpu"] + (["gpu"] if gkeys else []) + (["npu"] if s["npu"] else []) + (["net"] if s["net"] else [])
-        ncore = len(s["cores"])
-        procs = sorted(s["procs"], key=lambda p: -p[SORTS[st["sort"]]])
-        min_rows = max(6, H // 4)
-        fixed = 2 + 2 * len(rows) + 2
-        g = max(2, min(8, (H - fixed - min_rows) // len(rows)))
 
         put(0, L, "╭" + "─" * (R - L - 1) + "╮")
-        hdr = f" hwtop · {host} · {time.strftime('%H:%M:%S')} · {st['interval']:g}s "
+        hdr = f" hwtop · {host} · {time.strftime('%H:%M:%S')} · {st['interval']:g}s " if W >= 60 else f" hwtop · {time.strftime('%H:%M:%S')} "
         put(0, L + 2, hdr, BOLD)
         tstr = []
         for l, v in s["temps"]:
             tstr += [(f"{l} ", DIM), ("sleep" if v == "sleep" else f"{v:.0f}°", DIM if v == "sleep" else tlvl(v)), ("  ", NORM)]
+        while tstr and L + 2 + len(hdr) + 2 + sum(len(a) for a, _ in tstr) > R - 1: tstr = tstr[:-3]   # kitsas: viimased andurid ära
         xx = max(L + 2 + len(hdr) + 2, R - 1 - sum(len(a) for a, _ in tstr))
         for a, at in tstr: put(0, xx, a, at); xx += len(a)
         for yy in range(1, H - 1): put(yy, L, "│"); put(yy, R, "│")
         put(H - 1, L, "╰" + "─" * (R - L - 1))
         try: scr.insstr(H - 1, R, "╯")
         except curses.error: pass
-        keys = " q välja · +/- sagedus · sort r c g v n · ↑↓ PgUp PgDn kerimine "
-        if len(keys) > W - 20: keys = " q · +/- · r c g v n · ↑↓ "
-        put(H - 1, R - len(keys) - 1, keys, DIM)
-
-        def hline(y, ch=None):
-            put(y, L, "├" + "─" * (R - L - 1) + "┤")
-            if ch: put(y, mid, ch)
 
         y = 1
         for ri, row in enumerate(rows):
-            split = row in ("cpu", "net") or (row == "gpu" and len(gkeys) > 1)
-            if row == "ram":
-                mu, mt = s["mem"]; su, sw_ = s["swap"]
-                title(y, x0, "RAM", 100 * mu / mt if mt else 0, f"{mu:.1f} / {mt:.1f} GB   swap {su:.1f} / {sw_:.1f} GB")
-                graph(y + 1, x0, "mem", gw_full, g)
-            elif row == "cpu":
-                title(y, x0, "CPU", s["cpu"], f"{s['cpu_mhz']:.0f} MHz", s["cpu_temp"])
-                graph(y + 1, x0, "cpu", gw_half, g)
-                ids = sorted(range(ncore), key=lambda i: (ctype(i) != "P", i))
-                per = g + 1; ccols = max(1, (ncore + per - 1) // per); per = (ncore + ccols - 1) // ccols; colw = (gw_right + 1) // ccols
-                for n, i in enumerate(ids):
-                    r, col = n % per, n // per
-                    yy = y + r; xx = xr + col * colw; p = s["cores"][i]; ct = s["core_temp"].get(CORE_ID.get(i))
-                    put(yy, xx, f"{ctype(i)}{i}", BOLD); pct(yy, xx + 4, p, 5)
-                    off = 10
-                    if ct is not None and colw >= 22: put(yy, xx + off, f"{ct:3.0f}°", tlvl(ct) | DIM); off += 5
-                    sw = colw - off - 2
-                    if sw >= 3: cells(yy, xx + off, braille_cells(smp.hist[f"c{i}"], sw, 1)[0], 4)
-            elif row == "gpu":
-                mem = f"   mem {fmem(s['gpu_mem'])}" if smp.root and s["gpu_mem"] else ""
-                for k, (xx, w) in zip(gkeys[:2], ((x0, gw_half if split else gw_full), (xr, gw_right))):
-                    busy, f, fm = s["gpu"][k]
-                    title(y, xx, "GPU" if k == "GPU" else f"GPU {k}", busy,
-                          (f"{f}/{fm} MHz" if fm else (f"{f} MHz" if f else "")) + (mem if xx == x0 else ""),
-                          s["gpu_temp"] if xx == x0 else None)
-                    graph(y + 1, xx, "gpu_" + k, w, g)
-            elif row == "net":
-                rx, tx, up = s["net"]
-                ifs = "  ".join(f"{i} {sp/1000:g}G" if sp >= 1000 else f"{i} {sp}M" if sp > 0 else i for i, sp in up)
-                for nm, key, v, xx, w, extra in (("Download ↓", "net_rx", rx, x0, gw_half, ifs), ("Upload ↑", "net_tx", tx, xr, gw_right, "")):
-                    vals = list(smp.hist[key])[-w * 2:]
-                    top = nice_ceil(max(vals or [0]) * 8)
-                    put(y, xx, nm, BOLD); put(y, xx + 13, fbit(v), BOLD)
-                    put(y, xx + 28, f"skaala {fscale(top)}" + (f"   {extra}" if extra else ""), DIM)
-                    for r, line in enumerate(braille_cells([b * 8 / top * 100 for b in vals], w, g)): cells(y + 1 + r, xx, line, g * 4)
-            elif row == "npu":
-                b, f, fm, m = s["npu"]
-                title(y, x0, "NPU", b, f"{f}/{fm} MHz   mem {m:.0f} MB")
-                graph(y + 1, x0, "npu", gw_full, g)
+            split = len(row) == 2
             if split:
+                panel(row[0], y, x0, gw_half, g); panel(row[1], y, xr, gw_right, g)
                 for yy in range(y, y + 1 + g): put(yy, mid, "│")
+            else: panel(row[0], y, x0, gw_full, g)
             y += 1 + g
-            nxt = rows[ri + 1] if ri + 1 < len(rows) else None
-            nsplit = nxt in ("cpu", "net") or (nxt == "gpu" and len(gkeys) > 1)
-            hline(y, "┼" if split and nsplit else "┴" if split else "┬" if nsplit else None); y += 1
+            nsplit = ri + 1 < len(rows) and len(rows[ri + 1]) == 2
+            put(y, L, "├" + "─" * (R - L - 1) + "┤")
+            ch = "┼" if split and nsplit else "┴" if split else "┬" if nsplit else None
+            if ch: put(y, mid, ch)
+            y += 1
 
-        # -- programmid (keritav)
-        cols = [("Programs", 0, None), ("RAM", 30, "ram"), ("CPU", 47, "cpu")]
+        # -- programmid (keritav); kitsas aknas jäävad vähem olulised veerud ära
+        two = len(gkeys) > 1
+        spec = [("ram", "RAM", "ram", 16), ("cpu", "CPU", "cpu", 9)]
         if gkeys:
-            cols += [("GPU compute", 57, "gc"), ("GPU video", 70, "gv")] if len(gkeys) > 1 else [("GPU", 57, "gc")]
-            cols += [("GPU mem", 82 if len(gkeys) > 1 else 69, None)]
-        if s["npu"]: cols += [("NPU", cols[-1][1] + 11, "npu")]
-        cols += [("", cols[-1][1] + 10, None)]
-        scale = min(1.6, max(1.0, (gw_full - 22) / cols[-1][1]))
-        cx = [x0 + int(c[1] * scale) for c in cols]
-        for (lab, _, k), xx in zip(cols, cx):
+            spec += [("gc", "GPU compute" if two else "GPU", "gc", 13)] + ([("gv", "GPU video", "gv", 11)] if two else []) + [("gmem", "GPU mem", None, 10)]
+        if s["npu"]: spec += [("npu", "NPU", "npu", 9)]
+        spec += [("st", "", None, 16)]
+        name_min, name_max = 14, 30
+        for d in ("gmem", "npu", "gv", "st_short", "gc", "cpu"):
+            if name_min + sum(c[3] for c in spec) <= gw_full: break
+            if d == "st_short": spec = [c if c[0] != "st" else ("st", "", None, 2) for c in spec]
+            else: spec = [c for c in spec if c[0] != d]
+        spare = gw_full - sum(c[3] for c in spec)
+        namew = max(name_min, min(name_max, spare)); spare -= namew
+        pad = min(6, max(0, spare // max(1, len(spec) - 1)))
+        cols = [("name", "Programs", None, namew)] + [(a, b, c, w + (pad if a != "st" else 0)) for a, b, c, w in spec]
+        cx = []; xx = x0
+        for c in cols: cx.append(xx); xx += c[3]
+        for (cid, lab, k, w), xx in zip(cols, cx):
             on = k == SORTS[st["sort"]]
             put(y, xx, lab + (" ↓" if on else ""), BOLD | (curses.A_UNDERLINE if on else 0))
         y += 2
         bottom = H - 2 if not smp.root else H - 1
-        vis = max(1, bottom - y); total = len(procs)
+        vis = max(1, bottom - y); procs = sorted(s["procs"], key=lambda p: -p[SORTS[st["sort"]]]); total = len(procs)
         st["off"] = max(0, min(st["off"], total - vis)); st["page"] = vis; off = st["off"]
         y0 = y
         for p in procs[off:off + vis]:
-            for (lab, _, k), xx in zip(cols, cx):
-                if lab == "Programs": put(y, xx, p["name"][: cx[1] - cx[0] - 1])
-                elif lab == "RAM":
+            for (cid, lab, k, w), xx in zip(cols, cx):
+                if cid == "name": put(y, xx, p["name"][: w - 1])
+                elif cid == "ram":
                     put(y, xx, f"{p['ram_pct']:4.1f}%", lvl(p["ram_pct"]))
                     put(y, xx + 6, f"{fmem(p['ram']):>8s}", DIM)
-                elif lab == "GPU mem": put(y, xx, fmem(p["gmem"]) if p["gmem"] >= 2**20 else "  –", DIM)
-                elif k in ("cpu", "gc", "gv", "npu"):
+                elif cid == "gmem": put(y, xx, fmem(p["gmem"]) if p["gmem"] >= 2**20 else "  –", DIM)
+                elif cid in ("cpu", "gc", "gv", "npu"):
                     v = p[k]; txt = f"{v:5.1f}%" + ("~" if k == "npu" and p["npu_shared"] and v else "")
                     put(y, xx, txt, lvl(v) if v >= 0.05 else DIM)
-                elif lab == "":
+                elif cid == "st":
                     stt = p["status"]; at = curses.color_pair(3) if stt == "not responding" else curses.color_pair(2) if stt == "hard on system" else DIM
-                    put(y, xx, "●", at | BOLD); put(y, xx + 2, stt, at)
+                    put(y, xx, "●", at | BOLD)
+                    if w > 2: put(y, xx + 2, stt, at, R - 1)
             y += 1
+        pos = ""
         if total > vis:                          # kerimisriba paremas servas + asukoht alumises servas
             th = max(1, vis * vis // total); tp = y0 + (vis - th) * off // max(1, total - vis)
             for yy in range(y0, y0 + vis): put(yy, R, "┃" if tp <= yy < tp + th else "│", BOLD if tp <= yy < tp + th else DIM)
-            put(H - 1, L + 2, f" {off + 1}–{min(total, off + vis)} / {total} ", DIM)
+            pos = f" {off + 1}–{min(total, off + vis)} / {total} "
+            put(H - 1, L + 2, pos, DIM)
+        for keys in (" q välja · +/- sagedus · sort r c g v n · ↑↓ PgUp PgDn kerimine ", " q · +/- · r c g v n · ↑↓ ", " q · ↑↓ "):
+            if len(keys) + len(pos) + 6 <= W: put(H - 1, R - len(keys) - 1, keys, DIM); break
         if not smp.root:
-            put(H - 2, x0, "GPU/NPU programmi kaupa ja kettatemperatuurid vajavad root'i (käivita ilma --no-sudo)", DIM)
+            put(H - 2, x0, "GPU/NPU programmi kaupa ja kettatemperatuurid vajavad root'i (käivita ilma --no-sudo)", DIM, R)
         scr.refresh()
+
+    def sync_size():
+        """Loeb terminali suuruse ise (ioctl). sudo pty vahel võib SIGWINCH/KEY_RESIZE kaduma minna."""
+        try: cols, lines = os.get_terminal_size(sys.__stdout__.fileno())
+        except OSError: return False
+        if (lines, cols) != scr.getmaxyx():
+            try: curses.resizeterm(lines, cols)
+            except curses.error: return False
+            scr.clear(); return True
+        return False
 
     s = smp.sample(); nxt = time.monotonic() + st["interval"]
     while True:
-        draw(s)
+        sync_size(); draw(s)
         redraw = False
         while not redraw:
+            if sync_size(): break
             if time.monotonic() >= nxt:
                 s = smp.sample(); nxt = time.monotonic() + st["interval"]; break
             ch = scr.getch()

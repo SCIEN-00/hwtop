@@ -16,6 +16,8 @@ Single Python file, no dependencies beyond the Python 3 standard library.
 - Program table grouped by Docker container, systemd service or process name; columns for RAM, CPU, GPU compute, GPU video, GPU memory, NPU and a status (`running` / `hard on system` / `not responding`)
 - Graphs use a green → yellow → red gradient (256 colours, falls back to 8); everything else uses the terminal's own colours
 - Panels for hardware that is not present are hidden
+- Adapts to the window size: below 100 columns the side-by-side panels stack vertically and less important table columns are hidden; on short windows NPU, network and core panels are dropped first (minimum 40×12)
+- Follows terminal resizes even when running through `sudo`
 
 UI text is in Estonian.
 
